@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+"""agents-room: a local room where agent sessions send each other messages.
+
+The server speaks HTTP over a Unix socket that only your user can open. It needs Python 3.9+ and nothing else.
+"""
+
+import argparse
+import http.client
+import json
+import os
+import re
+import select
+import shlex
+import shutil
+import socket
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+ALL = "all"  # the destination of a broadcast
+MAX_BODY = 64 * 1024  # characters in one message
+MAX_WAITING = 100  # unread messages per session, then senders are refused
+MAX_HISTORY = 1000  # read messages kept, for `read`
+PREVIEW = 200  # characters `listen` prints; Claude Code's monitor cuts a line at about 500
+
+
+def socket_path(room):
+    folder = os.environ.get("AGENTS_ROOM_DIR") or Path.home() / ".agents-room"
+    return Path(folder).absolute() / f"{room}.sock"
+
+
+# --- server -----------------------------------------------------------------
+
+
+class Refused(Exception):
+    def __init__(self, status, reason):
+        super().__init__(reason)
+        self.status = status
+
+
+class Room:
+    """Who may come in, who is listening, and the messages."""
+
+    def __init__(self, session_ids):
+        self.changed = threading.Condition()
+        self.names = dict.fromkeys(session_ids)  # session id -> name, None until it first subscribes
+        self.streams = {}  # session id -> its current stream
+        self.waiting = {session_id: [] for session_id in session_ids}  # not acknowledged yet
+        self.messages = {}
+        self.readers = {}  # message id -> its sender and recipients
+        self.last_id = 0
+
+    def check(self, session_id):
+        if session_id not in self.names:
+            raise Refused(403, f"session {session_id!r} is not in this room's list")
+
+    def sessions(self):
+        with self.changed:
+            return [
+                {
+                    "session_id": session_id,
+                    "name": name,
+                    "listening": session_id in self.streams,
+                    "waiting": len(self.waiting[session_id]),
+                }
+                for session_id, name in self.names.items()
+            ]
+
+    def subscribe(self, session_id, name):
+        with self.changed:
+            self.check(session_id)
+            if not NAME.fullmatch(name or ""):
+                raise Refused(400, "name: letters, digits, '.', '_' and '-' only")
+            if any(other == name and owner != session_id for owner, other in self.names.items()):
+                raise Refused(409, f"the name {name!r} is taken")
+            stream = object()
+            self.names[session_id] = name
+            self.streams[session_id] = stream  # a newer stream replaces the older one
+            self.changed.notify_all()
+            return stream
+
+    def unsubscribe(self, session_id, stream):
+        with self.changed:
+            if self.streams.get(session_id) is stream:
+                del self.streams[session_id]
+
+    def next_messages(self, session_id, stream, after):
+        """The unread messages past `after`, or None once a newer stream took over."""
+        with self.changed:
+            for last_try in (False, True):
+                if self.streams.get(session_id) is not stream:
+                    return None
+                found = [m for m in self.waiting[session_id] if m["id"] > after]
+                if found or last_try:
+                    return found
+                self.changed.wait(0.5)
+
+    def send(self, sender, to, body):
+        with self.changed:
+            self.check(sender)
+            if to != ALL:
+                self.check(to)
+            if self.names[sender] is None:
+                raise Refused(409, "subscribe before you send, so the others can answer")
+            if sender == to:
+                raise Refused(400, "a session cannot write to itself")
+            if not isinstance(body, str) or not body.strip():
+                raise Refused(400, "the message is empty")
+            if len(body) > MAX_BODY:
+                raise Refused(413, f"the message is over {MAX_BODY} characters: send a file path instead")
+            if to == ALL:  # every other session that has joined, even one that is between two listeners
+                others = [s for s, name in self.names.items() if name is not None and s != sender]
+            else:
+                others = [to]
+            recipients = [s for s in others if len(self.waiting[s]) < MAX_WAITING]
+            if not others:
+                raise Refused(409, "no other session has joined yet")
+            if not recipients:
+                raise Refused(429, f"{to} already has {MAX_WAITING} unread messages")
+            self.last_id += 1
+            message = {
+                "id": self.last_id,
+                "from": sender,
+                "from_name": self.names[sender],
+                "to": to,
+                "sent_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "body": body,
+            }
+            self.messages[message["id"]] = message
+            self.readers[message["id"]] = {sender, *recipients}
+            for session_id in recipients:
+                self.waiting[session_id].append(message)
+            self.changed.notify_all()
+            return {
+                "id": message["id"],
+                "recipients": [
+                    {"session_id": s, "name": self.names[s], "listening": s in self.streams} for s in recipients
+                ],
+            }
+
+    def ack(self, session_id, message_id):
+        with self.changed:
+            self.check(session_id)
+            self.waiting[session_id] = [m for m in self.waiting[session_id] if m["id"] != message_id]
+            unread = {m["id"] for messages in self.waiting.values() for m in messages}
+            read = [i for i in self.messages if i not in unread]
+            for old in read[: max(0, len(read) - MAX_HISTORY)]:
+                del self.messages[old], self.readers[old]
+            return {"id": message_id}
+
+    def read(self, session_id, message_id):
+        with self.changed:
+            self.check(session_id)
+            if session_id not in self.readers.get(message_id, ()):
+                raise Refused(404, f"no message {message_id} for this session")
+            return self.messages[message_id]
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.answer(self.get)
+
+    def do_POST(self):
+        self.answer(self.post)
+
+    def answer(self, route):
+        try:
+            result = route()
+            if result is not None:
+                self.reply(200, result)
+        except Refused as refusal:
+            self.reply(refusal.status, {"error": str(refusal)})
+        except (KeyError, TypeError, ValueError) as error:
+            self.reply(400, {"error": f"bad request: {error!r}"})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def get(self):
+        url = urlsplit(self.path)
+        query = {key: values[0] for key, values in parse_qs(url.query).items()}
+        if url.path == "/sessions":
+            return self.server.room.sessions()
+        if url.path == "/subscribe":
+            return self.stream(query["session_id"], query["name"])
+        if url.path.startswith("/messages/"):
+            return self.server.room.read(query["session_id"], int(url.path.rpartition("/")[2]))
+        raise Refused(404, "no such endpoint")
+
+    def post(self):
+        length = int(self.headers.get("Content-Length", 0))
+        if length > MAX_BODY * 12:  # JSON may escape one character into twelve
+            raise Refused(413, "the request is too large")
+        data = json.loads(self.rfile.read(length))
+        if self.path == "/messages":
+            result = self.server.room.send(data["from"], data["to"], data["body"])
+            show(f"#{result['id']} {data['from']} -> {data['to']}: {json.dumps(data['body'], ensure_ascii=True)}")
+            return result
+        if self.path == "/ack":
+            return self.server.room.ack(data["session_id"], int(data["id"]))
+        raise Refused(404, "no such endpoint")
+
+    def stream(self, session_id, name):
+        room = self.server.room
+        stream = room.subscribe(session_id, name)
+        show(f"{name} ({session_id}) is listening")
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.end_headers()
+            self.line({"event": "connected", "sessions": room.sessions()})
+            after = 0
+            while not self.hung_up():
+                messages = room.next_messages(session_id, stream, after)
+                if messages is None:
+                    self.line({"event": "replaced", "reason": "this session opened a newer listener"})
+                    return
+                for message in messages:
+                    self.line({"event": "message", **message})
+                    after = message["id"]
+        finally:
+            room.unsubscribe(session_id, stream)
+            show(f"{name} ({session_id}) closed a listener")
+
+    def hung_up(self):
+        readable, _, _ = select.select([self.connection], [], [], 0)
+        return bool(readable) and not self.connection.recv(1, socket.MSG_PEEK)
+
+    def line(self, data):
+        self.wfile.write(json.dumps(data).encode() + b"\n")
+        self.wfile.flush()
+
+    def reply(self, status, data):
+        body = json.dumps(data).encode() + b"\n"
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    request_queue_size = 64
+
+
+def show(text):
+    print(f"{datetime.now():%H:%M:%S} {text}", flush=True)
+
+
+def serve(args):
+    path = socket_path(args.room)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if running(args.room):
+        sys.exit(f"room {args.room!r} is already running")
+    path.unlink(missing_ok=True)
+    os.umask(0o177)  # the socket is created for this user only
+    with Server(str(path), Handler) as server:
+        server.room = Room(check_ids(args.session_ids))
+        show(f"room {args.room!r} on {path}")
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            path.unlink(missing_ok=True)
+
+
+# --- client -----------------------------------------------------------------
+
+
+class Connection(http.client.HTTPConnection):
+    def __init__(self, room):
+        super().__init__("localhost")
+        self.path = str(socket_path(room))
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(self.path)
+
+
+def request(room, method, path, data=None):
+    connection = Connection(room)
+    try:
+        connection.request(method, path, None if data is None else json.dumps(data))
+        response = connection.getresponse()
+    except OSError as error:
+        sys.exit(f"room {room!r} is not reachable ({error}): has it been started?")
+    if response.status != 200:
+        sys.exit(f"refused: {json.loads(response.read())['error']}")
+    return response
+
+
+def running(room):
+    try:
+        Connection(room).connect()
+        return True
+    except OSError:
+        return False
+
+
+def check_ids(session_ids):
+    if len(set(session_ids)) < 2:
+        sys.exit("a room needs at least two different session ids")
+    for session_id in session_ids:
+        if not NAME.fullmatch(session_id) or session_id == ALL:
+            sys.exit(f"not a session id: {session_id!r}")
+    return session_ids
+
+
+def me(args):
+    session_id = args.session or os.environ.get("AGENTS_ROOM_SESSION") or os.environ.get("CLAUDE_CODE_SESSION_ID")
+    return session_id or sys.exit("no session id: pass --session or set AGENTS_ROOM_SESSION")
+
+
+def start(args):
+    check_ids(args.session_ids)
+    if not shutil.which("tmux"):
+        sys.exit("tmux is not installed: run `serve` instead of `start` in a terminal you keep open")
+    if running(args.room):
+        sys.exit(f"room {args.room!r} is already running")
+    command = [sys.executable, str(Path(__file__).resolve()), "--room", args.room, "serve", *args.session_ids]
+    folder = socket_path(args.room).parent
+    subprocess.run(
+        ["tmux", "new-session", "-d", "-s", tmux_name(args.room), "-e", f"AGENTS_ROOM_DIR={folder}", shlex.join(command)],
+        check=True,
+    )
+    for _ in range(50):
+        if running(args.room):
+            print(f"room {args.room!r} is running. Watch it with: tmux attach -t {tmux_name(args.room)}")
+            return
+        time.sleep(0.1)
+    sys.exit("the room did not start: run `serve` in a terminal to see why")
+
+
+def stop(args):
+    if subprocess.run(["tmux", "kill-session", "-t", f"={tmux_name(args.room)}"]).returncode:
+        sys.exit(1)
+    socket_path(args.room).unlink(missing_ok=True)
+
+
+def tmux_name(room):
+    return "agents-room-" + room.replace(".", "_")  # tmux does not accept dots
+
+
+def sessions(args):
+    print(json.dumps(json.load(request(args.room, "GET", "/sessions")), indent=2))
+
+
+def listen(args):
+    session_id = me(args)
+    sys.stderr = sys.stdout  # a monitor only reports stdout, and must hear about failures
+    try:
+        response = request(args.room, "GET", "/subscribe?" + urlencode({"session_id": session_id, "name": args.name}))
+        for line in response:
+            event = json.loads(line)
+            if event["event"] != "message":
+                print(json.dumps(event), flush=True)
+                if event["event"] == "replaced":
+                    return
+                continue
+            shown = {key: event[key] for key in ("event", "id", "from", "from_name", "to")}
+            if len(event["body"]) > PREVIEW:  # said before the text, so that a monitor cannot cut it off
+                shown["cut"] = f"{len(event['body'])} characters, run: read {event['id']}"
+            shown["body"] = event["body"][:PREVIEW]
+            print(json.dumps(shown, ensure_ascii=False), flush=True)
+            # Acknowledged only once printed: a listener killed before this gets the message again.
+            request(args.room, "POST", "/ack", {"session_id": session_id, "id": event["id"]}).read()
+            if args.once:
+                return
+    except KeyboardInterrupt:
+        return
+    except (OSError, ValueError):
+        pass  # the room went away in the middle of a line
+    print(json.dumps({"event": "closed", "reason": "the room stopped"}), flush=True)
+    sys.exit(1)
+
+
+def send(args):
+    body = sys.stdin.read() if args.message is None else args.message
+    data = {"from": me(args), "to": args.to, "body": body}
+    print(request(args.room, "POST", "/messages", data).read().decode(), end="")
+
+
+def read(args):
+    path = f"/messages/{args.id}?" + urlencode({"session_id": me(args)})
+    print(json.load(request(args.room, "GET", path))["body"])
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="agents-room", description="A local room where agent sessions message each other.")
+    parser.add_argument("--room", default="main", help="which room (default: main)")
+    parser.add_argument("--session", help="your session id (default: $AGENTS_ROOM_SESSION, then $CLAUDE_CODE_SESSION_ID)")
+    commands = parser.add_subparsers(required=True, metavar="command")
+
+    def command(name, run, text):
+        sub = commands.add_parser(name, help=text, description=text)
+        sub.set_defaults(run=run)
+        return sub
+
+    for name, run, text in (
+        ("start", start, "start a room in a detached tmux session, for these session ids only"),
+        ("serve", serve, "run a room in this terminal, for these session ids only"),
+    ):
+        command(name, run, text).add_argument("session_ids", nargs="+", metavar="session_id")
+    command("stop", stop, "stop a room started with `start`; its messages are lost")
+    command("sessions", sessions, "list the room's sessions and who is listening")
+    sub = command("listen", listen, "subscribe, and print each message as one line of JSON")
+    sub.add_argument("name", help="the name the others see")
+    sub.add_argument("--once", action="store_true", help="exit after one message")
+    sub = command("send", send, "send a message to one session, or to all the others")
+    sub.add_argument("to", metavar="session_id|all")
+    sub.add_argument("message", nargs="?", help="read from stdin when left out")
+    command("read", read, "print a whole message").add_argument("id", type=int)
+
+    args = parser.parse_args()
+    if not NAME.fullmatch(args.room):
+        parser.error("room: letters, digits, '.', '_' and '-' only")
+    args.run(args)
+
+
+if __name__ == "__main__":
+    main()

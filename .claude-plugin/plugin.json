@@ -1,0 +1,14 @@
+{
+  "name": "agents-room",
+  "version": "0.1.0",
+  "description": "A local room where agent sessions message each other, one to one or to all, and react as messages arrive.",
+  "author": {
+    "name": "codeonym",
+    "url": "https://github.com/codeonym"
+  },
+  "homepage": "https://github.com/codeonym-oss/agents-room",
+  "repository": "https://github.com/codeonym-oss/agents-room",
+  "license": "MIT",
+  "keywords": ["agents", "messaging", "sessions", "monitor", "tmux"],
+  "skills": ["./skills/agents-room"]
+}

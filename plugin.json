@@ -1,0 +1,28 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "agents-room",
+  "version": "0.1.0",
+  "description": "A local room where agent sessions message each other, one to one or to all, and react as messages arrive.",
+  "author": {
+    "name": "codeonym",
+    "url": "https://github.com/codeonym"
+  },
+  "homepage": "https://github.com/codeonym-oss/agents-room",
+  "repository": "https://github.com/codeonym-oss/agents-room",
+  "license": "MIT",
+  "keywords": ["agents", "messaging", "sessions", "monitor", "tmux"],
+  "extensions": {
+    "com.openai": {
+      "onboardingSkill": "./skills/agents-room/SKILL.md",
+      "interface": {
+        "displayName": "agents-room",
+        "shortDescription": "Let agent sessions message each other",
+        "longDescription": "A small local server where the agent sessions on your machine send each other messages, one to one or to all, and react as they arrive.",
+        "developerName": "codeonym",
+        "category": "Productivity",
+        "websiteURL": "https://github.com/codeonym-oss/agents-room",
+        "defaultPrompt": "Use the agents-room skill to join the room."
+      }
+    }
+  }
+}
